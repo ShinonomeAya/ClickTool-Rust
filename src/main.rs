@@ -10,9 +10,10 @@ use rand::Rng;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-    RegisterHotKey, ReleaseCapture, UnregisterHotKey, MOD_NOREPEAT,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, RegisterHotKey, ReleaseCapture, UnregisterHotKey,
+    MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -21,6 +22,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const HOTKEY_ID_START: i32 = 0x233;
 const HOTKEY_ID_STOP: i32 = 0x234;
+
+const KEY_OPTIONS: &[(&str, u16)] = &[
+    ("A", 0x41), ("B", 0x42), ("C", 0x43), ("D", 0x44), ("E", 0x45), ("F", 0x46),
+    ("G", 0x47), ("H", 0x48), ("I", 0x49), ("J", 0x4A), ("K", 0x4B), ("L", 0x4C),
+    ("M", 0x4D), ("N", 0x4E), ("O", 0x4F), ("P", 0x50), ("Q", 0x51), ("R", 0x52),
+    ("S", 0x53), ("T", 0x54), ("U", 0x55), ("V", 0x56), ("W", 0x57), ("X", 0x58),
+    ("Y", 0x59), ("Z", 0x5A),
+    ("0", 0x30), ("1", 0x31), ("2", 0x32), ("3", 0x33), ("4", 0x34),
+    ("5", 0x35), ("6", 0x36), ("7", 0x37), ("8", 0x38), ("9", 0x39),
+    ("F1", 0x70), ("F2", 0x71), ("F3", 0x72), ("F4", 0x73),
+    ("F5", 0x74), ("F6", 0x75), ("F7", 0x76), ("F8", 0x77),
+    ("F9", 0x78), ("F10", 0x79), ("F11", 0x7A), ("F12", 0x7B),
+    ("Space", 0x20), ("Enter", 0x0D), ("Esc", 0x1B), ("Tab", 0x09),
+    ("Backspace", 0x08), ("Up", 0x26), ("Down", 0x28), ("Left", 0x25), ("Right", 0x27),
+    ("Ctrl", 0x11), ("Shift", 0x10), ("Alt", 0x12),
+];
 
 static HOTKEY_START: std::sync::LazyLock<Arc<AtomicBool>> =
     std::sync::LazyLock::new(|| Arc::new(AtomicBool::new(false)));
@@ -84,6 +101,7 @@ struct ClickToolApp {
     mode_index: usize,
     jitter: bool,
     click_count_text: String,
+    key_index: usize,
     running: Arc<AtomicBool>,
     stop_sender: Option<mpsc::Sender<()>>,
     clicker_thread: Option<thread::JoinHandle<()>>,
@@ -100,6 +118,7 @@ impl ClickToolApp {
             mode_index: 0,
             jitter: false,
             click_count_text: "0".to_string(),
+            key_index: 0,
             running: Arc::new(AtomicBool::new(false)),
             stop_sender: None,
             clicker_thread: None,
@@ -132,6 +151,7 @@ impl ClickToolApp {
                             "mode" => self.mode_index = val.parse().unwrap_or(0),
                             "jitter" => self.jitter = val.parse().unwrap_or(false),
                             "count" => self.click_count_text = val.to_string(),
+                            "key" => self.key_index = val.parse().unwrap_or(0),
                             _ => {}
                         }
                     }
@@ -146,8 +166,8 @@ impl ClickToolApp {
                 let _ = std::fs::create_dir_all(parent);
             }
             let content = format!(
-                "interval={}\nmode={}\njitter={}\ncount={}\n",
-                self.interval_text, self.mode_index, self.jitter, self.click_count_text
+                "interval={}\nmode={}\njitter={}\ncount={}\nkey={}\n",
+                self.interval_text, self.mode_index, self.jitter, self.click_count_text, self.key_index
             );
             let _ = std::fs::write(path, content);
         }
@@ -175,6 +195,7 @@ impl ClickToolApp {
         let max_count: u64 = self.click_count_text.parse().unwrap_or(0);
         let mode = self.mode_index;
         let jitter = self.jitter;
+        let key_index = self.key_index;
 
         self.running.store(true, Ordering::Relaxed);
         self.count = 0;
@@ -184,50 +205,86 @@ impl ClickToolApp {
         self.stop_sender = Some(tx);
 
         self.clicker_thread = Some(thread::spawn(move || {
-            let mut input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_LEFTDOWN,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
+            let is_keyboard = mode >= 6;
+            let is_key_hold = mode == 7;
+            let is_mouse_long_press = mode == 2 || mode == 3;
+            let skip_count_limit = is_mouse_long_press || is_key_hold;
+            let vk = KEY_OPTIONS
+                .get(key_index)
+                .map(|(_, v)| *v)
+                .unwrap_or(0x41);
 
-            let (down_flag, up_flag) = match mode {
-                1 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-                _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            let mut input = if is_keyboard {
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk),
+                            wScan: 0,
+                            dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0),
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                }
+            } else {
+                let (down_flag, _up_flag) = match mode {
+                    1 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                    _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                };
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: 0,
+                            dwFlags: down_flag,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                }
             };
 
             let is_wheel = mode == 4 || mode == 5;
             let wheel_data: u32 = if mode == 5 { 0xFFFF_FFFFu32 - 119 } else { 120 };
-            let is_long_press = mode == 2 || mode == 3;
+            let (mouse_down_flag, mouse_up_flag) = match mode {
+                1 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            };
 
             let mut count = 0u64;
             let mut rng = rand::thread_rng();
 
             while running.load(Ordering::Relaxed) {
-                if max_count > 0 && count >= max_count && !is_long_press {
+                if max_count > 0 && count >= max_count && !skip_count_limit {
                     break;
                 }
 
                 if is_wheel {
                     input.Anonymous.mi.dwFlags = MOUSEEVENTF_WHEEL;
                     input.Anonymous.mi.mouseData = wheel_data;
+                } else if is_keyboard {
+                    input.Anonymous.ki.dwFlags =
+                        windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0);
                 } else {
-                    input.Anonymous.mi.dwFlags = down_flag;
+                    input.Anonymous.mi.dwFlags = mouse_down_flag;
                 }
 
                 unsafe {
                     let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
                 }
 
-                if !is_long_press && !is_wheel {
-                    input.Anonymous.mi.dwFlags = up_flag;
+                if is_keyboard {
+                    if !is_key_hold {
+                        input.Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
+                        unsafe {
+                            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                        }
+                    }
+                } else if !is_mouse_long_press && !is_wheel {
+                    input.Anonymous.mi.dwFlags = mouse_up_flag;
                     unsafe {
                         let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
                     }
@@ -256,8 +313,14 @@ impl ClickToolApp {
                 }
             }
 
-            if is_long_press && !is_wheel {
-                input.Anonymous.mi.dwFlags = up_flag;
+            if is_mouse_long_press && !is_wheel {
+                input.Anonymous.mi.dwFlags = mouse_up_flag;
+                unsafe {
+                    let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                }
+            }
+            if is_key_hold {
+                input.Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
                 unsafe {
                     let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
                 }
@@ -356,6 +419,8 @@ impl eframe::App for ClickToolApp {
                     3 => "\u{53f3}\u{952e}\u{957f}\u{6309}",
                     4 => "\u{6eda}\u{8f6e}\u{4e0a}",
                     5 => "\u{6eda}\u{8f6e}\u{4e0b}",
+                    6 => "\u{6309}\u{952e}\u{8fde}\u{70b9}",
+                    7 => "\u{6309}\u{952e}\u{957f}\u{6309}",
                     _ => "\u{5de6}\u{952e}",
                 };
                 egui::ComboBox::from_id_salt("mode")
@@ -368,8 +433,28 @@ impl eframe::App for ClickToolApp {
                         ui.selectable_value(&mut self.mode_index, 3, "\u{53f3}\u{952e}\u{957f}\u{6309}");
                         ui.selectable_value(&mut self.mode_index, 4, "\u{6eda}\u{8f6e}\u{4e0a}");
                         ui.selectable_value(&mut self.mode_index, 5, "\u{6eda}\u{8f6e}\u{4e0b}");
+                        ui.selectable_value(&mut self.mode_index, 6, "\u{6309}\u{952e}\u{8fde}\u{70b9}");
+                        ui.selectable_value(&mut self.mode_index, 7, "\u{6309}\u{952e}\u{957f}\u{6309}");
                     });
             });
+
+            if self.mode_index >= 6 {
+                ui.horizontal(|ui| {
+                    ui.label("\u{952e}\u{4f4d}:");
+                    let key_text = KEY_OPTIONS
+                        .get(self.key_index)
+                        .map(|(name, _)| *name)
+                        .unwrap_or("A");
+                    egui::ComboBox::from_id_salt("key")
+                        .selected_text(key_text)
+                        .width(70.0)
+                        .show_ui(ui, |ui| {
+                            for (i, (name, _)) in KEY_OPTIONS.iter().enumerate() {
+                                ui.selectable_value(&mut self.key_index, i, *name);
+                            }
+                        });
+                });
+            }
 
             ui.horizontal(|ui| {
                 ui.label("\u{6b21}\u{6570}:");
