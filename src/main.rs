@@ -370,7 +370,10 @@ impl eframe::App for ClickToolApp {
 
         egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
             let top = ui.available_rect_before_wrap();
-            let drag_rect = egui::Rect::from_min_size(top.min, egui::vec2(top.width(), 28.0));
+            let drag_rect = egui::Rect::from_min_size(
+                top.min,
+                egui::vec2(top.width() - 80.0, 28.0),
+            );
             let drag = ui.interact(drag_rect, egui::Id::new("drag"), egui::Sense::drag());
             if drag.drag_started() {
                 if let Some(hwnd) = self.hwnd {
