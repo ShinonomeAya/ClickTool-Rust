@@ -486,9 +486,9 @@ impl eframe::App for ClickToolApp {
             });
 
             let btn_text = if is_running {
-                "\u{505c}\u{6b62}"
+                "\u{505c}\u{6b62} (F1)"
             } else {
-                "\u{5f00}\u{59cb}"
+                "\u{5f00}\u{59cb} (F1)"
             };
             let btn_color = if is_running {
                 egui::Color32::from_rgb(180, 60, 60)
