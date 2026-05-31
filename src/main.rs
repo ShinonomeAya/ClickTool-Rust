@@ -10,18 +10,17 @@ use rand::Rng;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, RegisterHotKey, ReleaseCapture, UnregisterHotKey,
-    MOD_NOREPEAT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, RegisterHotKey, ReleaseCapture,
+    UnregisterHotKey, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, ShowWindow, SW_MINIMIZE, WM_HOTKEY, WM_NCLBUTTONDOWN, HTCAPTION,
 };
 
-const HOTKEY_ID_START: i32 = 0x233;
-const HOTKEY_ID_STOP: i32 = 0x234;
+const HOTKEY_ID_TOGGLE: i32 = 0x233;
 
 const KEY_OPTIONS: &[(&str, u16)] = &[
     ("A", 0x41), ("B", 0x42), ("C", 0x43), ("D", 0x44), ("E", 0x45), ("F", 0x46),
@@ -39,9 +38,7 @@ const KEY_OPTIONS: &[(&str, u16)] = &[
     ("Ctrl", 0x11), ("Shift", 0x10), ("Alt", 0x12),
 ];
 
-static HOTKEY_START: std::sync::LazyLock<Arc<AtomicBool>> =
-    std::sync::LazyLock::new(|| Arc::new(AtomicBool::new(false)));
-static HOTKEY_STOP: std::sync::LazyLock<Arc<AtomicBool>> =
+static HOTKEY_TOGGLE: std::sync::LazyLock<Arc<AtomicBool>> =
     std::sync::LazyLock::new(|| Arc::new(AtomicBool::new(false)));
 
 unsafe extern "system" fn subclass_proc(
@@ -54,10 +51,8 @@ unsafe extern "system" fn subclass_proc(
 ) -> LRESULT {
     if msg == WM_HOTKEY {
         let id = wparam.0 as i32;
-        if id == HOTKEY_ID_START {
-            HOTKEY_START.store(true, Ordering::Relaxed);
-        } else if id == HOTKEY_ID_STOP {
-            HOTKEY_STOP.store(true, Ordering::Relaxed);
+        if id == HOTKEY_ID_TOGGLE {
+            HOTKEY_TOGGLE.store(true, Ordering::Relaxed);
         }
         return LRESULT(0);
     }
@@ -102,6 +97,8 @@ struct ClickToolApp {
     jitter: bool,
     click_count_text: String,
     key_index: usize,
+    capturing_key: bool,
+    capture_after: Option<std::time::Instant>,
     running: Arc<AtomicBool>,
     stop_sender: Option<mpsc::Sender<()>>,
     clicker_thread: Option<thread::JoinHandle<()>>,
@@ -119,6 +116,8 @@ impl ClickToolApp {
             jitter: false,
             click_count_text: "0".to_string(),
             key_index: 0,
+            capturing_key: false,
+            capture_after: None,
             running: Arc::new(AtomicBool::new(false)),
             stop_sender: None,
             clicker_thread: None,
@@ -176,8 +175,7 @@ impl ClickToolApp {
     fn setup_hotkey(&mut self, hwnd: HWND) {
         unsafe {
             let _ = SetWindowSubclass(hwnd, Some(subclass_proc), 0, 0);
-            let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID_START, MOD_NOREPEAT, 0x70);
-            let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID_STOP, MOD_NOREPEAT, 0x71);
+            let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID_TOGGLE, MOD_NOREPEAT, 0x70);
         }
         self.hwnd = Some(hwnd);
     }
@@ -350,15 +348,31 @@ impl eframe::App for ClickToolApp {
             }
         }
 
-        if HOTKEY_START.swap(false, Ordering::Relaxed) {
+        if HOTKEY_TOGGLE.swap(false, Ordering::Relaxed) {
             if self.running.load(Ordering::Relaxed) {
                 self.stop();
             } else {
                 self.start();
             }
         }
-        if HOTKEY_STOP.swap(false, Ordering::Relaxed) {
-            self.stop();
+
+        if self.capturing_key {
+            if let Some(deadline) = self.capture_after {
+                if std::time::Instant::now() > deadline {
+                    for (i, (_, vk)) in KEY_OPTIONS.iter().enumerate() {
+                        unsafe {
+                            if GetAsyncKeyState(*vk as i32) < 0 {
+                                self.key_index = i;
+                                self.capturing_key = false;
+                                self.capture_after = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.capturing_key = false;
+            }
         }
 
         let is_running = self.running.load(Ordering::Relaxed);
@@ -448,14 +462,18 @@ impl eframe::App for ClickToolApp {
                         .get(self.key_index)
                         .map(|(name, _)| *name)
                         .unwrap_or("A");
-                    egui::ComboBox::from_id_salt("key")
-                        .selected_text(key_text)
-                        .width(70.0)
-                        .show_ui(ui, |ui| {
-                            for (i, (name, _)) in KEY_OPTIONS.iter().enumerate() {
-                                ui.selectable_value(&mut self.key_index, i, *name);
-                            }
-                        });
+                    ui.label(egui::RichText::new(key_text).monospace().strong());
+                    let btn_label = if self.capturing_key {
+                        "\u{8bf7}\u{6309}\u{952e}..."
+                    } else {
+                        "\u{9009}\u{62e9}"
+                    };
+                    if ui.button(btn_label).clicked() && !self.capturing_key {
+                        self.capturing_key = true;
+                        self.capture_after = Some(
+                            std::time::Instant::now() + Duration::from_millis(300),
+                        );
+                    }
                 });
             }
 
@@ -468,9 +486,9 @@ impl eframe::App for ClickToolApp {
             });
 
             let btn_text = if is_running {
-                "\u{505c}\u{6b62} (F2)"
+                "\u{505c}\u{6b62}"
             } else {
-                "\u{5f00}\u{59cb} (F1)"
+                "\u{5f00}\u{59cb}"
             };
             let btn_color = if is_running {
                 egui::Color32::from_rgb(180, 60, 60)
@@ -503,7 +521,7 @@ impl eframe::App for ClickToolApp {
 
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.small("F1 \u{5f00}\u{59cb}  F2 \u{505c}\u{6b62}");
+                ui.small("F1 \u{5f00}\u{5173}");
             });
         });
 
@@ -517,8 +535,7 @@ impl eframe::App for ClickToolApp {
         self.save_config();
         if let Some(hwnd) = self.hwnd {
             unsafe {
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_START);
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_STOP);
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_TOGGLE);
             }
         }
     }
