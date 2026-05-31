@@ -11,182 +11,14 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, MOUSE_EVENT_FLAGS, RegisterHotKey, ReleaseCapture, UnregisterHotKey, MOD_NOREPEAT,
+    KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, RegisterHotKey, ReleaseCapture,
+    UnregisterHotKey, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SendMessageW, ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE,
-    WM_HOTKEY, WM_NCLBUTTONDOWN, HTCAPTION,
+    SendMessageW, ShowWindow, SW_MINIMIZE, WM_HOTKEY, WM_NCLBUTTONDOWN, HTCAPTION,
 };
-
-#[derive(Debug, Clone)]
-enum ScriptCommand {
-    Delay(u64),
-    LeftClick(Option<(i32, i32)>),
-    RightClick(Option<(i32, i32)>),
-    LeftClickLong(Option<(i32, i32)>, bool),
-    RightClickLong(Option<(i32, i32)>, bool),
-    MouseWheel(i32),
-    CreateProcess(String),
-    Title(String),
-    Once,
-    Exit,
-}
-
-fn parse_script(content: &str) -> Vec<ScriptCommand> {
-    let mut commands = Vec::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some(r_index) = line.rfind(')') else { continue };
-        let Some(l_index) = line.find('(') else { continue };
-        let cmd = line[..l_index].trim();
-        let args_str = &line[l_index + 1..r_index];
-        let args: Vec<&str> = args_str.split(',').map(|s| s.trim()).collect();
-
-        match cmd.to_lowercase().as_str() {
-            "delay" | "sleep" => {
-                if let Ok(ms) = args_str.parse::<u64>() {
-                    commands.push(ScriptCommand::Delay(ms));
-                }
-            }
-            "left_click" => {
-                commands.push(ScriptCommand::LeftClick(parse_coords(&args)));
-            }
-            "right_click" => {
-                commands.push(ScriptCommand::RightClick(parse_coords(&args)));
-            }
-            "left_click_long" => {
-                if args.len() >= 3 {
-                    let press = args[2] == "1";
-                    commands.push(ScriptCommand::LeftClickLong(parse_coords(&args[..2]), press));
-                }
-            }
-            "right_click_long" => {
-                if args.len() >= 3 {
-                    let press = args[2] == "1";
-                    commands.push(ScriptCommand::RightClickLong(parse_coords(&args[..2]), press));
-                }
-            }
-            "mouse_wheel" => {
-                if let Ok(v) = args_str.parse::<i32>() {
-                    commands.push(ScriptCommand::MouseWheel(v));
-                }
-            }
-            "create_process" => {
-                commands.push(ScriptCommand::CreateProcess(args_str.trim_matches('"').to_string()));
-            }
-            "title" => {
-                commands.push(ScriptCommand::Title(args_str.trim_matches('"').to_string()));
-            }
-            "once" => commands.push(ScriptCommand::Once),
-            "exit" | "quit" => commands.push(ScriptCommand::Exit),
-            _ => {}
-        }
-    }
-    commands
-}
-
-fn parse_coords(args: &[&str]) -> Option<(i32, i32)> {
-    if args.len() >= 2 {
-        let x = args[0].trim();
-        let y = args[1].trim();
-        if !x.eq_ignore_ascii_case("null") && !y.eq_ignore_ascii_case("null") {
-            if let (Ok(xv), Ok(yv)) = (x.parse::<i32>(), y.parse::<i32>()) {
-                return Some((xv, yv));
-            }
-        }
-    }
-    None
-}
-
-fn parse_schedule_time(time_str: &str) -> Result<std::time::SystemTime, ()> {
-    let parts: Vec<&str> = time_str.split(':').collect();
-    if parts.len() != 2 {
-        return Err(());
-    }
-    let hour: u64 = parts[0].parse().map_err(|_| ())?;
-    let minute: u64 = parts[1].parse().map_err(|_| ())?;
-    if hour > 23 || minute > 59 {
-        return Err(());
-    }
-    let now = std::time::SystemTime::now();
-    let since_epoch = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let total_secs = since_epoch.as_secs();
-    let days = total_secs / 86400;
-    let target_secs = days * 86400 + hour * 3600 + minute * 60;
-    let target = std::time::UNIX_EPOCH + std::time::Duration::from_secs(target_secs);
-    Ok(target)
-}
-
-fn move_mouse_to(coords: Option<(i32, i32)>, input_size: i32) {
-    if let Some((x, y)) = coords {
-        unsafe {
-            let sw = GetSystemMetrics(SM_CXSCREEN);
-            let sh = GetSystemMetrics(SM_CYSCREEN);
-            let dx = (x * 65535) / sw;
-            let dy = (y * 65535) / sh;
-            let _ = SendInput(
-                &[INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            dx,
-                            dy,
-                            mouseData: 0,
-                            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                }],
-                input_size,
-            );
-        }
-    }
-}
-
-fn send_mouse_click(coords: Option<(i32, i32)>, down_flag: MOUSE_EVENT_FLAGS, up_flag: MOUSE_EVENT_FLAGS, input_size: i32) {
-    move_mouse_to(coords, input_size);
-    unsafe {
-        let _ = SendInput(
-            &[INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: down_flag,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            }],
-            input_size,
-        );
-        let _ = SendInput(
-            &[INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: up_flag,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            }],
-            input_size,
-        );
-    }
-}
 
 const HOTKEY_ID_TOGGLE: i32 = 0x233;
 
@@ -273,9 +105,6 @@ struct ClickToolApp {
     hotkey_initialized: bool,
     hwnd: Option<HWND>,
     count: u64,
-    script_path: String,
-    use_schedule: bool,
-    schedule_time: String,
 }
 
 impl ClickToolApp {
@@ -295,9 +124,6 @@ impl ClickToolApp {
             hotkey_initialized: false,
             hwnd: None,
             count: 0,
-            script_path: String::new(),
-            use_schedule: false,
-            schedule_time: "00:00".to_string(),
         };
         app.load_config();
         app
@@ -325,9 +151,6 @@ impl ClickToolApp {
                             "jitter" => self.jitter = val.parse().unwrap_or(false),
                             "count" => self.click_count_text = val.to_string(),
                             "key" => self.key_index = val.parse().unwrap_or(0),
-                            "script" => self.script_path = val.to_string(),
-                            "schedule" => self.use_schedule = val.parse().unwrap_or(false),
-                            "stime" => self.schedule_time = val.to_string(),
                             _ => {}
                         }
                     }
@@ -342,9 +165,8 @@ impl ClickToolApp {
                 let _ = std::fs::create_dir_all(parent);
             }
             let content = format!(
-                "interval={}\nmode={}\njitter={}\ncount={}\nkey={}\nscript={}\nschedule={}\nstime={}\n",
-                self.interval_text, self.mode_index, self.jitter, self.click_count_text, self.key_index,
-                self.script_path, self.use_schedule, self.schedule_time
+                "interval={}\nmode={}\njitter={}\ncount={}\nkey={}\n",
+                self.interval_text, self.mode_index, self.jitter, self.click_count_text, self.key_index
             );
             let _ = std::fs::write(path, content);
         }
@@ -364,7 +186,7 @@ impl ClickToolApp {
         }
 
         let interval: u64 = self.interval_text.parse().unwrap_or(100);
-        if interval == 0 && self.mode_index != 8 {
+        if interval == 0 {
             return;
         }
 
@@ -372,19 +194,6 @@ impl ClickToolApp {
         let mode = self.mode_index;
         let jitter = self.jitter;
         let key_index = self.key_index;
-        let use_schedule = self.use_schedule;
-        let schedule_time = self.schedule_time.clone();
-
-        let script_cmds: Vec<ScriptCommand> = if mode == 8 {
-            let path = self.script_path.trim();
-            if path.is_empty() { return; }
-            match std::fs::read_to_string(path) {
-                Ok(content) => parse_script(&content),
-                Err(_) => return,
-            }
-        } else {
-            Vec::new()
-        };
 
         self.running.store(true, Ordering::Relaxed);
         self.count = 0;
@@ -394,24 +203,7 @@ impl ClickToolApp {
         self.stop_sender = Some(tx);
 
         self.clicker_thread = Some(thread::spawn(move || {
-            // 定时触发等待
-            if use_schedule {
-                if let Ok(target) = parse_schedule_time(&schedule_time) {
-                    let now = std::time::SystemTime::now();
-                    if let Ok(wait_duration) = target.duration_since(now) {
-                        match rx.recv_timeout(wait_duration) {
-                            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                running.store(false, Ordering::Relaxed);
-                                return;
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        }
-                    }
-                }
-            }
-
-            let is_script = mode == 8;
-            let is_keyboard = mode >= 6 && mode <= 7;
+            let is_keyboard = mode >= 6;
             let is_key_hold = mode == 7;
             let is_mouse_long_press = mode == 2 || mode == 3;
             let skip_count_limit = is_mouse_long_press || is_key_hold;
@@ -462,120 +254,12 @@ impl ClickToolApp {
 
             let mut count = 0u64;
             let mut rng = rand::thread_rng();
-            let mut script_index = 0usize;
-            let mut script_once = false;
-            let input_size = std::mem::size_of::<INPUT>() as i32;
 
-            'main_loop: while running.load(Ordering::Relaxed) {
-                if max_count > 0 && count >= max_count && !skip_count_limit && !is_script {
+            while running.load(Ordering::Relaxed) {
+                if max_count > 0 && count >= max_count && !skip_count_limit {
                     break;
                 }
 
-                if is_script {
-                    if script_cmds.is_empty() {
-                        break;
-                    }
-                    if script_index >= script_cmds.len() {
-                        if script_once {
-                            break;
-                        }
-                        script_index = 0;
-                    }
-
-                    let cmd = &script_cmds[script_index];
-                    script_index += 1;
-
-                    match cmd {
-                        ScriptCommand::Delay(ms) => {
-                            match rx.recv_timeout(Duration::from_millis(*ms)) {
-                                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            }
-                        }
-                        ScriptCommand::LeftClick(coords) => {
-                            send_mouse_click(*coords, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, input_size);
-                            count += 1;
-                        }
-                        ScriptCommand::RightClick(coords) => {
-                            send_mouse_click(*coords, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, input_size);
-                            count += 1;
-                        }
-                        ScriptCommand::LeftClickLong(coords, press) => {
-                            move_mouse_to(*coords, input_size);
-                            let flag = if *press { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP };
-                            unsafe {
-                                let _ = SendInput(
-                                    &[INPUT {
-                                        r#type: INPUT_MOUSE,
-                                        Anonymous: INPUT_0 {
-                                            mi: MOUSEINPUT {
-                                                dx: 0, dy: 0, mouseData: 0,
-                                                dwFlags: flag, time: 0, dwExtraInfo: 0,
-                                            },
-                                        },
-                                    }],
-                                    input_size,
-                                );
-                            }
-                            count += 1;
-                        }
-                        ScriptCommand::RightClickLong(coords, press) => {
-                            move_mouse_to(*coords, input_size);
-                            let flag = if *press { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP };
-                            unsafe {
-                                let _ = SendInput(
-                                    &[INPUT {
-                                        r#type: INPUT_MOUSE,
-                                        Anonymous: INPUT_0 {
-                                            mi: MOUSEINPUT {
-                                                dx: 0, dy: 0, mouseData: 0,
-                                                dwFlags: flag, time: 0, dwExtraInfo: 0,
-                                            },
-                                        },
-                                    }],
-                                    input_size,
-                                );
-                            }
-                            count += 1;
-                        }
-                        ScriptCommand::MouseWheel(value) => {
-                            unsafe {
-                                let _ = SendInput(
-                                    &[INPUT {
-                                        r#type: INPUT_MOUSE,
-                                        Anonymous: INPUT_0 {
-                                            mi: MOUSEINPUT {
-                                                dx: 0, dy: 0,
-                                                mouseData: *value as u32,
-                                                dwFlags: MOUSEEVENTF_WHEEL,
-                                                time: 0, dwExtraInfo: 0,
-                                            },
-                                        },
-                                    }],
-                                    input_size,
-                                );
-                            }
-                            count += 1;
-                        }
-                        ScriptCommand::CreateProcess(path) => {
-                            let _ = std::process::Command::new("cmd").args(["/c", path]).spawn();
-                            count += 1;
-                        }
-                        ScriptCommand::Title(_text) => {
-                            count += 1;
-                        }
-                        ScriptCommand::Once => {
-                            script_once = true;
-                        }
-                        ScriptCommand::Exit => {
-                            break 'main_loop;
-                        }
-                    }
-
-                    continue;
-                }
-
-                // 原有连点逻辑
                 if is_wheel {
                     input.Anonymous.mi.dwFlags = MOUSEEVENTF_WHEEL;
                     input.Anonymous.mi.mouseData = wheel_data;
@@ -587,20 +271,20 @@ impl ClickToolApp {
                 }
 
                 unsafe {
-                    let _ = SendInput(&[input], input_size);
+                    let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
                 }
 
                 if is_keyboard {
                     if !is_key_hold {
                         input.Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
                         unsafe {
-                            let _ = SendInput(&[input], input_size);
+                            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
                         }
                     }
                 } else if !is_mouse_long_press && !is_wheel {
                     input.Anonymous.mi.dwFlags = mouse_up_flag;
                     unsafe {
-                        let _ = SendInput(&[input], input_size);
+                        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
                     }
                 }
 
@@ -627,16 +311,16 @@ impl ClickToolApp {
                 }
             }
 
-            if is_mouse_long_press && !is_wheel && !is_script {
+            if is_mouse_long_press && !is_wheel {
                 input.Anonymous.mi.dwFlags = mouse_up_flag;
                 unsafe {
-                    let _ = SendInput(&[input], input_size);
+                    let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
                 }
             }
-            if is_key_hold && !is_script {
+            if is_key_hold {
                 input.Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
                 unsafe {
-                    let _ = SendInput(&[input], input_size);
+                    let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
                 }
             }
 
@@ -754,7 +438,6 @@ impl eframe::App for ClickToolApp {
                     5 => "\u{6eda}\u{8f6e}\u{4e0b}",
                     6 => "\u{6309}\u{952e}\u{8fde}\u{70b9}",
                     7 => "\u{6309}\u{952e}\u{957f}\u{6309}",
-                    8 => "\u{811a}\u{672c}",
                     _ => "\u{5de6}\u{952e}",
                 };
                 egui::ComboBox::from_id_salt("mode")
@@ -769,11 +452,10 @@ impl eframe::App for ClickToolApp {
                         ui.selectable_value(&mut self.mode_index, 5, "\u{6eda}\u{8f6e}\u{4e0b}");
                         ui.selectable_value(&mut self.mode_index, 6, "\u{6309}\u{952e}\u{8fde}\u{70b9}");
                         ui.selectable_value(&mut self.mode_index, 7, "\u{6309}\u{952e}\u{957f}\u{6309}");
-                        ui.selectable_value(&mut self.mode_index, 8, "\u{811a}\u{672c}");
                     });
             });
 
-            if self.mode_index >= 6 && self.mode_index != 8 {
+            if self.mode_index >= 6 {
                 ui.horizontal(|ui| {
                     ui.label("\u{952e}\u{4f4d}:");
                     let key_text = KEY_OPTIONS
@@ -795,34 +477,12 @@ impl eframe::App for ClickToolApp {
                 });
             }
 
-            if self.mode_index == 8 {
-                ui.horizontal(|ui| {
-                    ui.label("\u{811a}\u{672c}:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.script_path).desired_width(160.0),
-                    );
-                    if ui.button("\u{6d4f}\u{89c8}").clicked() {
-                        // TODO: file dialog via Windows API
-                    }
-                });
-            }
-
             ui.horizontal(|ui| {
                 ui.label("\u{6b21}\u{6570}:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.click_count_text).desired_width(55.0),
                 );
                 ui.label("(0=\u{65e0}\u{9650})");
-            });
-
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.use_schedule, "\u{5b9a}\u{65f6}\u{89e6}\u{53d1}");
-                if self.use_schedule {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.schedule_time).desired_width(50.0),
-                    );
-                    ui.label("(HH:MM)");
-                }
             });
 
             let btn_text = if is_running {
